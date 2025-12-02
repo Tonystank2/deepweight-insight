@@ -70,6 +70,8 @@ class AppState:
         self.paused = True
         self.bbox = None
         self.tracker = None
+        self.trackers = []
+        self.barbell_rois = []
         self.tracking_active = False
         self.path_by_frame = []
         self.path_points = deque(maxlen=TRAIL_MAX_POINTS)
@@ -331,10 +333,118 @@ def calculate_metrics(points_with_sel, fps, sensitivity):
         'duration': len(pts) / fps if fps > 0 else 0,
         'speeds': speeds,
         'accelerations': accs,
-        'dwell_times': dwell_times
+        'dwell_times': dwell_times,
+        'points': pts
     }
     
     return metrics
+
+def export_tracking_data(metrics, output_dir, filename_prefix="tracker"):
+    """Export tracking metrics to CSV and Report"""
+    import pandas as pd
+    import os
+    from datetime import datetime
+    import matplotlib.pyplot as plt
+    
+    if not metrics:
+        return False
+        
+    os.makedirs(output_dir, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    
+    # 1. Export Time Series Data (CSV)
+    data = []
+    pts = metrics['points']
+    speeds = [0] + metrics['speeds'] # Pad to match length
+    accs = [0, 0] + metrics['accelerations'] # Pad to match length
+    dwells = [0] + metrics['dwell_times'] # Pad
+    
+    # Ensure all lists are same length as pts
+    min_len = min(len(pts), len(speeds), len(accs), len(dwells))
+    
+    for i in range(min_len):
+        data.append({
+            'frame': i,
+            'x': pts[i][0],
+            'y': pts[i][1],
+            'speed': speeds[i] if i < len(speeds) else 0,
+            'acceleration': accs[i] if i < len(accs) else 0,
+            'dwell_frames': dwells[i] if i < len(dwells) else 0
+        })
+        
+    df = pd.DataFrame(data)
+    csv_path = os.path.join(output_dir, f"{filename_prefix}_data_{timestamp}.csv")
+    df.to_csv(csv_path, index=False)
+    
+    # 2. Export Summary Report (TXT)
+    report_path = os.path.join(output_dir, f"{filename_prefix}_report_{timestamp}.txt")
+    with open(report_path, 'w') as f:
+        f.write("BARBELL TRACKING ANALYSIS REPORT\n")
+        f.write("=" * 40 + "\n\n")
+        f.write(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.write(f"Duration: {metrics['duration']:.2f}s\n")
+        f.write(f"Total Frames: {metrics['total_frames']}\n\n")
+        
+        f.write("KINEMATICS\n")
+        f.write("-" * 20 + "\n")
+        f.write(f"Total Distance: {metrics['total_distance']:.2f} px\n")
+        f.write(f"Vertical ROM:   {metrics['vertical_rom']:.2f} px\n")
+        f.write(f"Horizontal Sway:{metrics['horizontal_sway']:.2f} px\n\n")
+        
+        f.write("SPEED (px/s)\n")
+        f.write("-" * 20 + "\n")
+        f.write(f"Average: {metrics['avg_speed']:.2f}\n")
+        f.write(f"Maximum: {metrics['max_speed']:.2f}\n")
+        f.write(f"Minimum: {metrics['min_speed']:.2f}\n\n")
+        
+        f.write("ACCELERATION (px/s²)\n")
+        f.write("-" * 20 + "\n")
+        f.write(f"Average: {metrics['avg_acceleration']:.2f}\n")
+        f.write(f"Maximum: {metrics['max_acceleration']:.2f}\n")
+        
+    # 3. Generate Graphs
+    try:
+        # Speed Plot
+        plt.figure(figsize=(10, 6))
+        plt.plot(speeds, label='Speed (px/s)', color='green')
+        plt.title('Movement Speed over Time')
+        plt.xlabel('Frame')
+        plt.ylabel('Speed (px/s)')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.savefig(os.path.join(output_dir, f"{filename_prefix}_graph_speed.png"))
+        plt.close()
+        
+        # Acceleration Plot
+        plt.figure(figsize=(10, 6))
+        plt.plot(accs, label='Acceleration (px/s²)', color='orange')
+        plt.title('Movement Acceleration over Time')
+        plt.xlabel('Frame')
+        plt.ylabel('Acceleration (px/s²)')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.savefig(os.path.join(output_dir, f"{filename_prefix}_graph_acceleration.png"))
+        plt.close()
+        
+        # Trajectory Plot
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        plt.figure(figsize=(8, 8))
+        plt.plot(xs, ys, label='Path', color='blue')
+        plt.scatter(xs[0], ys[0], color='green', label='Start', zorder=5)
+        plt.scatter(xs[-1], ys[-1], color='red', label='End', zorder=5)
+        plt.title('Movement Trajectory')
+        plt.xlabel('X Position')
+        plt.ylabel('Y Position')
+        plt.gca().invert_yaxis()
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.savefig(os.path.join(output_dir, f"{filename_prefix}_graph_trajectory.png"))
+        plt.close()
+    except Exception as e:
+        print(f"Graph generation failed: {e}")
+        
+    return True
 
 def draw_analytics_speed_view(points_with_sel, viz_mode, W, H, FPS, sensitivity, scale=SPEED_VIEW_SCALE):
     if points_with_sel is None:
@@ -746,9 +856,203 @@ class SensitivityControls(QWidget):
     def on_dwell_high_changed(self, value):
         self.state.sensitivity.dwell_high_threshold = value
 
+# === Batch Processor ===
+class BatchProcessor(QThread):
+    progress = Signal(int)
+    finished = Signal(bool, str)
+    frame_ready = Signal(object)  # Emits QImage for live preview
+    
+    def __init__(self, video_path, roi, output_dir, start_frame=0, end_frame=-1):
+        super().__init__()
+        self.video_path = video_path
+        self.roi = roi
+        self.output_dir = output_dir
+        self.start_frame = start_frame
+        self.end_frame = end_frame
+        self.sensitivity = SensitivitySettings()
+        
+    def preprocess_frame(self, frame):
+        """Enhance frame for better tracking of small objects"""
+        # Convert to LAB color space
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        
+        # Apply CLAHE to L-channel
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8,8))
+        cl = clahe.apply(l)
+        
+        # Merge channels
+        limg = cv2.merge((cl, a, b))
+        
+        # Convert back to BGR
+        enhanced = cv2.cvtColor(limg, cv2.COLOR_LAB2BGR)
+        
+        # Mild sharpening
+        kernel = np.array([[0, -1, 0],
+                           [-1, 5,-1],
+                           [0, -1, 0]])
+        sharpened = cv2.filter2D(enhanced, -1, kernel)
+        
+        return sharpened
+
+    def run(self):
+        try:
+            cap = cv2.VideoCapture(self.video_path)
+            if not cap.isOpened():
+                self.finished.emit(False, f"Could not open video: {self.video_path}")
+                return
+                
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            
+            tracker1 = create_tracker()
+            tracker2 = create_tracker()
+            
+            if not tracker1 or not tracker2:
+                self.finished.emit(False, "No tracker available")
+                return
+            
+            # Seek to start frame
+            cap.set(cv2.CAP_PROP_POS_FRAMES, self.start_frame)
+            
+            ret, frame = cap.read()
+            if not ret:
+                self.finished.emit(False, "Could not read first frame")
+                return
+                
+            # Initialize trackers with enhanced frame
+            # self.roi is now ((x1, y1, w1, h1), (x2, y2, w2, h2))
+            bbox1, bbox2 = self.roi
+            
+            tracker1.init(frame, bbox1)
+            tracker2.init(frame, bbox2)
+            
+            # Setup Video Writer
+            os.makedirs(self.output_dir, exist_ok=True)
+            video_out_path = os.path.join(self.output_dir, "tracked_video.mp4")
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            out = cv2.VideoWriter(video_out_path, fourcc, fps, (width, height))
+            
+            path_points = []
+            frame_idx = 0
+            
+            # Add initial point (midpoint)
+            c1 = (int(bbox1[0] + bbox1[2]/2), int(bbox1[1] + bbox1[3]/2))
+            c2 = (int(bbox2[0] + bbox2[2]/2), int(bbox2[1] + bbox2[3]/2))
+            
+            mid_x = (c1[0] + c2[0]) // 2
+            mid_y = (c1[1] + c2[1]) // 2
+            path_points.append(((mid_x, mid_y), -1))
+            
+            # Process first frame visualization
+            vis_frame = frame.copy()
+            cv2.line(vis_frame, c1, c2, (0, 255, 255), 2)
+            cv2.circle(vis_frame, c1, 5, (0, 0, 255), -1)
+            cv2.circle(vis_frame, c2, 5, (0, 0, 255), -1)
+            cv2.rectangle(vis_frame, (int(bbox1[0]), int(bbox1[1])), (int(bbox1[0]+bbox1[2]), int(bbox1[1]+bbox1[3])), (0, 255, 0), 2)
+            cv2.rectangle(vis_frame, (int(bbox2[0]), int(bbox2[1])), (int(bbox2[0]+bbox2[2]), int(bbox2[1]+bbox2[3])), (0, 255, 0), 2)
+            
+            draw_trail_colored(vis_frame, path_points)
+            out.write(vis_frame)
+            self.frame_ready.emit(self.convert_frame(vis_frame))
+            
+            while True:
+                # Check end frame
+                if self.end_frame > 0 and (self.start_frame + frame_idx) >= self.end_frame:
+                    break
+                    
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                    
+                frame_idx += 1
+                
+                ok1, new_bbox1 = tracker1.update(frame)
+                ok2, new_bbox2 = tracker2.update(frame)
+                
+                vis_frame = frame.copy()
+                
+                if ok1 and ok2:
+                    p1 = (int(new_bbox1[0] + new_bbox1[2]/2), int(new_bbox1[1] + new_bbox1[3]/2))
+                    p2 = (int(new_bbox2[0] + new_bbox2[2]/2), int(new_bbox2[1] + new_bbox2[3]/2))
+                    
+                    mid_x = (p1[0] + p2[0]) // 2
+                    mid_y = (p1[1] + p2[1]) // 2
+                    center = (mid_x, mid_y)
+                    
+                    path_points.append((center, -1))
+                    
+                    cv2.line(vis_frame, p1, p2, (0, 255, 255), 2)
+                    cv2.circle(vis_frame, p1, 5, (0, 0, 255), -1)
+                    cv2.circle(vis_frame, p2, 5, (0, 0, 255), -1)
+                else:
+                    path_points.append(None)
+                    draw_text(vis_frame, "Tracking Lost", (50, 50), color=Theme.DANGER)
+                
+                display_points = path_points[-TRAIL_MAX_POINTS:]
+                draw_trail_colored(vis_frame, display_points)
+                
+                out.write(vis_frame)
+                
+                # Calculate live metrics
+                metrics = calculate_metrics(path_points, fps, self.sensitivity)
+                
+                # Emit rich data
+                data = {
+                    'video': self.convert_frame(vis_frame),
+                    'metrics': metrics
+                }
+                self.frame_ready.emit(data)
+                    
+                if frame_idx % 10 == 0:
+                    self.progress.emit(int((frame_idx / total_frames) * 100))
+            
+            cap.release()
+            out.release()
+            
+            # Calculate and export metrics
+            metrics = calculate_metrics(path_points, fps, self.sensitivity)
+            if metrics:
+                export_tracking_data(metrics, self.output_dir, "tracker_batch")
+                
+                # Generate and save analytics graphs/heatmaps
+                # 1. Speed Heatmap
+                speed_img = draw_analytics_speed_view(path_points, 1, width, height, fps, self.sensitivity)
+                cv2.imwrite(os.path.join(self.output_dir, "analytics_speed.png"), speed_img)
+                
+                # 2. Acceleration Heatmap
+                acc_img = draw_analytics_speed_view(path_points, 2, width, height, fps, self.sensitivity)
+                cv2.imwrite(os.path.join(self.output_dir, "analytics_acceleration.png"), acc_img)
+                
+                self.finished.emit(True, "Tracking complete")
+            else:
+                self.finished.emit(False, "No metrics calculated (tracking might have failed)")
+            
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.finished.emit(False, str(e))
+
+    def convert_frame(self, frame):
+        rgb_image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb_image.shape
+        bytes_per_line = ch * w
+        return QImage(rgb_image.data, w, h, bytes_per_line, QImage.Format_RGB888).copy()
+            
+    def emit_frame(self, frame):
+        """Convert frame to QImage and emit"""
+        rgb_image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb_image.shape
+        bytes_per_line = ch * w
+        qt_image = QImage(rgb_image.data, w, h, bytes_per_line, QImage.Format_RGB888)
+        # Copy to ensure data persists after frame is garbage collected
+        self.frame_ready.emit(qt_image.copy())
+
 # === Main Window ===
 class BarbellTrackerUI(QMainWindow):
-    def __init__(self):
+    def __init__(self, video_path=None, output_dir=None):
         super().__init__()
         self.state = AppState()
         self.cap = None
@@ -756,8 +1060,14 @@ class BarbellTrackerUI(QMainWindow):
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_frame)
         
+        self.auto_video_path = video_path
+        self.output_dir = output_dir
+        
         self.init_ui()
         
+        if self.auto_video_path:
+            QTimer.singleShot(100, lambda: self.load_video(self.auto_video_path))
+
     def init_ui(self):
         self.setWindowTitle("Barbell Tracker Pro - Advanced Analytics")
         self.setMinimumSize(1400, 900)
@@ -859,6 +1169,14 @@ class BarbellTrackerUI(QMainWindow):
         file_layout.addWidget(load_btn)
         file_layout.addWidget(self.record_btn)
         file_layout.addWidget(body_metrics_btn)
+        
+        if self.output_dir:
+            save_exit_btn = QPushButton("💾 Save & Next Video")
+            save_exit_btn.clicked.connect(self.save_and_exit)
+            save_exit_btn.setMinimumHeight(40)
+            save_exit_btn.setStyleSheet("background-color: #2196F3; font-weight: bold; color: white;")
+            file_layout.addWidget(save_exit_btn)
+            
         file_group.setLayout(file_layout)
         controls_layout.addWidget(file_group)
         
@@ -1058,8 +1376,9 @@ class BarbellTrackerUI(QMainWindow):
                 f"Failed to open Body Metrics: {str(e)}"
             )
         
-    def load_video(self):
-        filename, _ = QFileDialog.getOpenFileName(self, "Load Video", "", "Video Files (*.mp4 *.avi *.mov)")
+    def load_video(self, filename=None):
+        if not filename:
+            filename, _ = QFileDialog.getOpenFileName(self, "Load Video", "", "Video Files (*.mp4 *.avi *.mov)")
         if not filename:
             return
             
@@ -1092,6 +1411,34 @@ class BarbellTrackerUI(QMainWindow):
             self.tracking_status.setText("● Status: Video Loaded")
             self.tracking_status.setStyleSheet("color: #52c41a; font-weight: bold;")
             
+    def save_and_exit(self):
+        if not self.output_dir:
+            return
+            
+        # Ensure we have data
+        all_points = [p for p in self.state.path_by_frame if p is not None]
+        if not all_points:
+            QMessageBox.warning(self, "No Data", "No tracking data to save. Please track the barbell first.")
+            return
+            
+        # Calculate metrics
+        metrics = calculate_metrics(all_points, self.state.video_fps, self.state.sensitivity)
+        if metrics:
+            # Export Data
+            export_tracking_data(metrics, self.output_dir, "barbell_analysis")
+            
+            # Save Graphs
+            speed_img = draw_analytics_speed_view(all_points, 1, self.state.W, self.state.H, self.state.video_fps, self.state.sensitivity)
+            cv2.imwrite(os.path.join(self.output_dir, "barbell_speed_heatmap.png"), speed_img)
+            
+            acc_img = draw_analytics_speed_view(all_points, 2, self.state.W, self.state.H, self.state.video_fps, self.state.sensitivity)
+            cv2.imwrite(os.path.join(self.output_dir, "barbell_accel_heatmap.png"), acc_img)
+            
+            QMessageBox.information(self, "Saved", f"Analysis saved to {self.output_dir}")
+            self.close()
+        else:
+            QMessageBox.warning(self, "Error", "Failed to calculate metrics.")
+
     def toggle_playback(self):
         self.state.paused = not self.state.paused
         if self.state.paused:
@@ -1136,12 +1483,24 @@ class BarbellTrackerUI(QMainWindow):
         self.state.frame = frame
         self.state.frame_idx = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1
         
-        if self.state.tracking_active and self.state.tracker:
-            ok, new_bbox = self.state.tracker.update(frame)
-            if ok:
-                self.state.bbox = tuple(map(int, new_bbox))
-                x, y, w, h = self.state.bbox
-                center = (x + w // 2, y + h // 2)
+        if self.state.tracking_active and len(self.state.trackers) == 2:
+            new_centers = []
+            all_ok = True
+            
+            for i, tracker in enumerate(self.state.trackers):
+                ok, bbox = tracker.update(frame)
+                if ok:
+                    x, y, w, h = map(int, bbox)
+                    center = (x + w // 2, y + h // 2)
+                    new_centers.append(center)
+                else:
+                    all_ok = False
+                    break
+            
+            if all_ok:
+                p1 = new_centers[0]
+                p2 = new_centers[1]
+                center = ((p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2)
                 
                 active_sel = self.get_active_selection_at_frame(self.state.frame_idx)
                 
@@ -1160,7 +1519,7 @@ class BarbellTrackerUI(QMainWindow):
                 self.tracking_status.setStyleSheet("color: #d9534f; font-weight: bold;")
         
         self.update_display()
-        
+            
     def on_timeline_change(self, value):
         if not self.cap or self.timer.isActive():
             return
@@ -1198,28 +1557,29 @@ class BarbellTrackerUI(QMainWindow):
             QMessageBox.warning(self, "Selection Too Small", "Selection must span at least 2 frames")
             
     def start_tracking(self):
-        if self.state.bbox is None:
-            QMessageBox.warning(self, "No ROI", "Please draw a region of interest first")
-            return
-        
-        tracker = create_tracker()
-        if tracker is None:
-            error_msg = ("No tracker available in your OpenCV installation.\n\n"
-                        "To fix this, install opencv-contrib-python:\n"
-                        "pip uninstall opencv-python\n"
-                        "pip install opencv-contrib-python\n\n"
-                        "Or update your OpenCV version:\n"
-                        "pip install --upgrade opencv-contrib-python")
-            QMessageBox.critical(self, "Tracker Error", error_msg)
+        if len(self.state.barbell_rois) != 2:
+            QMessageBox.warning(self, "Invalid Selection", "Please select 2 ends of the barbell by drawing boxes")
             return
         
         try:
-            tracker.init(self.state.frame, tuple(map(int, self.state.bbox)))
-            self.state.tracker = tracker
+            self.state.trackers = []
+            
+            for roi in self.state.barbell_rois:
+                tracker = create_tracker()
+                if tracker is None:
+                    raise Exception("Could not create tracker")
+                
+                tracker.init(self.state.frame, tuple(map(int, roi)))
+                self.state.trackers.append(tracker)
+            
             self.state.tracking_active = True
             
-            x, y, w, h = self.state.bbox
-            center = (x + w // 2, y + h // 2)
+            # Calculate center
+            r1 = self.state.barbell_rois[0]
+            r2 = self.state.barbell_rois[1]
+            c1 = (r1[0] + r1[2]/2, r1[1] + r1[3]/2)
+            c2 = (r2[0] + r2[2]/2, r2[1] + r2[3]/2)
+            center = ((c1[0] + c2[0]) / 2, (c1[1] + c2[1]) / 2)
             
             active_sel = self.get_active_selection_at_frame(self.state.frame_idx)
             sel_idx = self.state.selections.index(active_sel) if active_sel else -1
@@ -1233,7 +1593,7 @@ class BarbellTrackerUI(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Tracking initialization failed: {e}\n\nTry reinstalling opencv-contrib-python")
             self.state.tracking_active = False
-            self.state.tracker = None
+            self.state.trackers = []
             
     def clear_trail(self):
         self.state.path_by_frame = [None] * max(1, self.state.total_frames)
@@ -1246,7 +1606,8 @@ class BarbellTrackerUI(QMainWindow):
                                      "This will clear all tracking data and selections. Continue?",
                                      QMessageBox.Yes | QMessageBox.No)
         if reply == QMessageBox.Yes:
-            self.state.tracker = None
+            self.state.trackers = []
+            self.state.barbell_rois = []
             self.state.bbox = None
             self.state.tracking_active = False
             self.state.path_points.clear()
@@ -1319,17 +1680,38 @@ class BarbellTrackerUI(QMainWindow):
         display = self.state.frame.copy()
         draw_trail_colored(display, display_points)
         
-        if self.state.bbox:
-            active_sel = self.get_active_selection_at_frame(self.state.frame_idx)
-            bbox_color = active_sel.color if active_sel else Theme.PRIMARY
-            if not self.state.tracking_active:
-                bbox_color = Theme.ACCENT
-            draw_bbox(display, self.state.bbox, bbox_color)
-        
+        # Draw barbell
+        if len(self.state.barbell_rois) == 2:
+            r1 = self.state.barbell_rois[0]
+            r2 = self.state.barbell_rois[1]
+            c1 = (int(r1[0] + r1[2]/2), int(r1[1] + r1[3]/2))
+            c2 = (int(r2[0] + r2[2]/2), int(r2[1] + r2[3]/2))
+            
+            cv2.line(display, c1, c2, Theme.ACCENT, 2, cv2.LINE_AA)
+            cv2.circle(display, c1, 5, Theme.PRIMARY, -1, cv2.LINE_AA)
+            cv2.circle(display, c2, 5, Theme.PRIMARY, -1, cv2.LINE_AA)
+            
+            # Draw ROIs
+            cv2.rectangle(display, (r1[0], r1[1]), (r1[0]+r1[2], r1[1]+r1[3]), Theme.PRIMARY, 2)
+            cv2.rectangle(display, (r2[0], r2[1]), (r2[0]+r2[2], r2[1]+r2[3]), Theme.PRIMARY, 2)
+            
+            # Draw ROIs if tracking (update positions)
+            if self.state.tracking_active and len(self.state.trackers) == 2:
+                # Trackers update logic is in update_frame, here we just visualize what we have
+                # But wait, update_frame doesn't update barbell_rois in state, it just uses local vars
+                # We should probably update state.barbell_rois in update_frame if we want them to move here?
+                # Actually update_frame calculates new centers but doesn't update rois in state.
+                # Let's just rely on the trail for movement visualization during tracking.
+                pass
+
+        elif len(self.state.barbell_rois) == 1:
+            r1 = self.state.barbell_rois[0]
+            cv2.rectangle(display, (r1[0], r1[1]), (r1[0]+r1[2], r1[1]+r1[3]), Theme.PRIMARY, 2)
+            
         if self.state.drawing and self.state.draw_start and self.state.draw_current:
             x1, y1 = self.state.draw_start
             x2, y2 = self.state.draw_current
-            draw_bbox(display, (min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1)), Theme.ACCENT)
+            cv2.rectangle(display, (min(x1, x2), min(y1, y2)), (max(x1, x2), max(y1, y2)), Theme.ACCENT, 1)
         
         rgb_image = cv2.cvtColor(display, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb_image.shape
@@ -1510,21 +1892,27 @@ class BarbellTrackerUI(QMainWindow):
         
     def on_video_mouse_press(self, x, y, button):
         if button == Qt.LeftButton:
-            self.state.drawing = True
-            label_w = self.main_video.width()
-            label_h = self.main_video.height()
-            pixmap = self.main_video.pixmap()
-            if pixmap:
-                pix_w = pixmap.width()
-                pix_h = pixmap.height()
-                offset_x = (label_w - pix_w) // 2
-                offset_y = (label_h - pix_h) // 2
-                scale_x = self.state.W / pix_w if pix_w > 0 else 1
-                scale_y = self.state.H / pix_h if pix_h > 0 else 1
-                vid_x = int((x - offset_x) * scale_x)
-                vid_y = int((y - offset_y) * scale_y)
-                self.state.draw_start = (vid_x, vid_y)
-                self.state.draw_current = (vid_x, vid_y)
+            if not self.state.tracking_active:
+                if len(self.state.barbell_rois) >= 2:
+                    self.state.barbell_rois = []
+                
+                label_w = self.main_video.width()
+                label_h = self.main_video.height()
+                pixmap = self.main_video.pixmap()
+                if pixmap:
+                    pix_w = pixmap.width()
+                    pix_h = pixmap.height()
+                    offset_x = (label_w - pix_w) // 2
+                    offset_y = (label_h - pix_h) // 2
+                    scale_x = self.state.W / pix_w if pix_w > 0 else 1
+                    scale_y = self.state.H / pix_h if pix_h > 0 else 1
+                    vid_x = int((x - offset_x) * scale_x)
+                    vid_y = int((y - offset_y) * scale_y)
+                    
+                    self.state.drawing = True
+                    self.state.draw_start = (vid_x, vid_y)
+                    self.state.draw_current = (vid_x, vid_y)
+                    self.update_display()
                 
     def on_video_mouse_move(self, x, y):
         if self.state.drawing:
@@ -1552,12 +1940,13 @@ class BarbellTrackerUI(QMainWindow):
                 x_min, x_max = min(x1, x2), max(x1, x2)
                 y_min, y_max = min(y1, y2), max(y1, y2)
                 w, h = x_max - x_min, y_max - y_min
-                if w > 30 and h > 30:
-                    self.state.bbox = (x_min, y_min, w, h)
-                    self.state.tracking_active = False
-                    self.state.path_points.clear()
-                    self.update_display()
-            self.state.draw_start = self.state.draw_current = None
+                
+                if w > 5 and h > 5:
+                    self.state.barbell_rois.append((x_min, y_min, w, h))
+                
+                self.state.draw_start = None
+                self.state.draw_current = None
+                self.update_display()
     
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1574,12 +1963,19 @@ class BarbellTrackerUI(QMainWindow):
         event.accept()
 
 if __name__ == "__main__":
+    import argparse
+    
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--video", help="Path to video file")
+    parser.add_argument("--output", help="Path to output directory")
+    args = parser.parse_args()
+
     app = QApplication(sys.argv)
     
     font = QFont("Segoe UI", 10)
     app.setFont(font)
     
-    window = BarbellTrackerUI()
+    window = BarbellTrackerUI(args.video, args.output)
     window.showMaximized()
     
     sys.exit(app.exec())
