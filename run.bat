@@ -7,7 +7,7 @@ setlocal enabledelayedexpansion
 set "CONDA_DIR=%USERPROFILE%\miniconda3"
 set "ENV_NAME=myenv"
 set "REQ_FILE=requirements.txt"
-set "UI_FILE=ui.py"
+set "UI_FILE=sequence.py"
 set "MINICONDA_URL=https://repo.anaconda.com/miniconda/Miniconda3-latest-Windows-x86_64.exe"
 
 :: ======================================
@@ -58,7 +58,7 @@ if defined ENV_FOUND (
 call conda activate %ENV_NAME%
 
 :: ======================================
-:: 5. Run UI script
+:: 5. Run sequence script
 :: ======================================
 if exist "%UI_FILE%" (
     echo [INFO] Running %UI_FILE%...
